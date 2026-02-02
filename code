@@ -1,0 +1,286 @@
+import cv2
+import mediapipe as mp
+import numpy as np
+import math, random, time
+
+# ---------- Utils ----------
+def dist(a, b):
+    return math.hypot(a[0]-b[0], a[1]-b[1])
+
+def clamp(x, lo, hi):
+    return max(lo, min(hi, x))
+
+# ---------- MediaPipe Hands ----------
+mp_hands = mp.solutions.hands
+hands = mp_hands.Hands(min_detection_confidence=0.7, min_tracking_confidence=0.7)
+
+cap = cv2.VideoCapture(0)
+
+# Try to get a decent resolution
+cap.set(cv2.CAP_PROP_FRAME_WIDTH,  960)
+cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+
+# ---------- Physics World ----------
+GRAVITY = 1.2
+FRICTION = 0.98       # air drag
+RESTITUTION = 0.60    # bounce
+WALL_PAD = 6
+
+# Object factory
+def new_obj(w, h):
+    typ = random.choice(["circle", "box"])
+    if typ == "circle":
+        r = random.randint(28, 48)
+        return {
+            "type": "circle",
+            "pos": [random.randint(100, w-100), random.randint(80, h//2)],
+            "vel": [0.0, 0.0],
+            "r": r,
+            "color": (random.randint(90,255), random.randint(90,255), random.randint(90,255)),
+            "grabbed": False
+        }
+    else:
+        sx, sy = random.randint(50, 100), random.randint(40, 90)
+        return {
+            "type": "box",
+            "pos": [random.randint(100, w-100), random.randint(80, h//2)],  # center
+            "vel": [0.0, 0.0],
+            "size": [sx, sy],  # width, height
+            "color": (random.randint(90,255), random.randint(90,255), random.randint(90,255)),
+            "grabbed": False
+        }
+
+objects = []
+
+def reset_scene(w, h):
+    objects.clear()
+    for _ in range(4):
+        objects.append(new_obj(w, h))
+
+# Circle–circle collision (simple elastic resolve)
+def resolve_circle_circle(a, b):
+    ax, ay = a["pos"]; ar = a["r"]
+    bx, by = b["pos"]; br = b["r"]
+    dx, dy = bx-ax, by-ay
+    d = math.hypot(dx, dy)
+    if d == 0:
+        # Prevent divide by zero – jitter slightly
+        dx, dy, d = 1.0, 0.0, 1.0
+    overlap = ar + br - d
+    if overlap > 0:
+        nx, ny = dx/d, dy/d
+        # Push them apart half–half
+        push = overlap / 2.0
+        a["pos"][0] -= nx * push
+        a["pos"][1] -= ny * push
+        b["pos"][0] += nx * push
+        b["pos"][1] += ny * push
+        # Velocity swap along normal
+        avn = a["vel"][0]*nx + a["vel"][1]*ny
+        bvn = b["vel"][0]*nx + b["vel"][1]*ny
+        a["vel"][0] += (bvn - avn) * nx
+        a["vel"][1] += (bvn - avn) * ny
+        b["vel"][0] += (avn - bvn) * nx
+        b["vel"][1] += (avn - bvn) * ny
+        # Dampen a bit
+        for o in (a, b):
+            o["vel"][0] *= RESTITUTION
+            o["vel"][1] *= RESTITUTION
+
+# AABB walls for circle
+def circle_world_bounds(o, w, h):
+    x, y = o["pos"]; vx, vy = o["vel"]; r = o["r"]
+    if x < r + WALL_PAD:
+        x = r + WALL_PAD; vx = -vx * RESTITUTION
+    if x > w - r - WALL_PAD:
+        x = w - r - WALL_PAD; vx = -vx * RESTITUTION
+    if y > h - r - WALL_PAD:
+        y = h - r - WALL_PAD; vy = -vy * RESTITUTION
+    if y < r + WALL_PAD:
+        y = r + WALL_PAD; vy = -vy * RESTITUTION
+    o["pos"] = [x, y]; o["vel"] = [vx, vy]
+
+# AABB walls for box (axis-aligned)
+def box_world_bounds(o, w, h):
+    cx, cy = o["pos"]; vx, vy = o["vel"]; sx, sy = o["size"]
+    xmin = sx/2 + WALL_PAD; xmax = w - sx/2 - WALL_PAD
+    ymin = sy/2 + WALL_PAD; ymax = h - sy/2 - WALL_PAD
+    if cx < xmin:
+        cx = xmin; vx = -vx * RESTITUTION
+    if cx > xmax:
+        cx = xmax; vx = -vx * RESTITUTION
+    if cy > ymax:
+        cy = ymax; vy = -vy * RESTITUTION
+    if cy < ymin:
+        cy = ymin; vy = -vy * RESTITUTION
+    o["pos"] = [cx, cy]; o["vel"] = [vx, vy]
+
+# Point overlap tests
+def point_in_circle(p, o):
+    return dist(p, o["pos"]) <= o["r"]
+
+def point_in_box(p, o):
+    cx, cy = o["pos"]; sx, sy = o["size"]
+    return (cx - sx/2 <= p[0] <= cx + sx/2) and (cy - sy/2 <= p[1] <= cy + sy/2)
+
+# ---------- Main Loop ----------
+pointer_history = []  # for throw velocity
+last_time = time.time()
+
+# Initialize after first frame to know size
+ret, first = cap.read()
+if not ret:
+    raise SystemExit("Webcam not available")
+first = cv2.flip(first, 1)
+H, W = first.shape[:2]
+reset_scene(W, H)
+
+while True:
+    ok, frame = cap.read()
+    if not ok:
+        break
+    frame = cv2.flip(frame, 1)
+    H, W = frame.shape[:2]
+
+    # Time step
+    now = time.time()
+    dt = max(1/120, min(1/20, now - last_time))  # clamp dt
+    last_time = now
+
+    img_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    results = hands.process(img_rgb)
+
+    # Canvas to draw simulation (clean background)
+    canvas = np.zeros_like(frame)
+
+    # --- Hand tracking & skeleton ---
+    pointer = None
+    grip = False  # index–thumb pinch
+    if results.multi_hand_landmarks:
+        for handLms in results.multi_hand_landmarks:
+            pts = []
+            for lm in handLms.landmark:
+                pts.append((int(lm.x * W), int(lm.y * H)))
+            # skeleton
+            conn = [
+                (0,1),(1,2),(2,3),(3,4),
+                (0,5),(5,6),(6,7),(7,8),
+                (0,9),(9,10),(10,11),(11,12),
+                (0,13),(13,14),(14,15),(15,16),
+                (0,17),(17,18),(18,19),(19,20)
+            ]
+            for a,b in conn:
+                cv2.line(canvas, pts[a], pts[b], (0,200,255), 4)
+            for p in pts:
+                cv2.circle(canvas, p, 8, (255,0,255), -1)
+
+            # pointer = index tip
+            pointer = pts[8]
+            cv2.circle(canvas, pointer, 12, (0,255,255), -1)
+
+            # pinch = index tip close to thumb tip
+            if dist(pts[8], pts[4]) < 40:
+                grip = True
+            break  # single hand is enough
+
+    # update pointer history for throw velocity
+    if pointer:
+        pointer_history.append((pointer[0], pointer[1], now))
+        # keep last 0.15s
+        pointer_history = [p for p in pointer_history if now - p[2] <= 0.15]
+    else:
+        pointer_history.clear()
+
+    # --- Pick / Move / Release logic ---
+    selected = None
+    if pointer:
+        # If gripping and touching something, mark grabbed
+        for o in objects:
+            touching = point_in_circle(pointer, o) if o["type"] == "circle" else point_in_box(pointer, o)
+            if touching:
+                if grip:
+                    o["grabbed"] = True
+                    selected = o
+                else:
+                    # if previously grabbed and now released → apply throw velocity
+                    if o["grabbed"]:
+                        o["grabbed"] = False
+                        if len(pointer_history) >= 2:
+                            x0,y0,t0 = pointer_history[0]
+                            x1,y1,t1 = pointer_history[-1]
+                            dt_throw = max(0.001, t1 - t0)
+                            vx = (x1 - x0) / dt_throw * 0.05
+                            vy = (y1 - y0) / dt_throw * 0.05
+                            o["vel"] = [vx, vy]
+                # if we found one under pointer, don't toggle others this frame
+                break
+
+    # If gripping but not exactly touching any new object, continue moving the one that was already grabbed
+    if grip and selected is None:
+        for o in objects:
+            if o.get("grabbed"):
+                selected = o
+                break
+
+    # --- Physics integrate ---
+    for o in objects:
+        if o.get("grabbed") and pointer:
+            # Smooth follow to reduce jitter
+            k = 0.7
+            ox, oy = o["pos"]
+            o["pos"][0] = ox * (1-k) + pointer[0] * k
+            o["pos"][1] = oy * (1-k) + pointer[1] * k
+            o["vel"] = [0.0, 0.0]
+        else:
+            # Gravity + velocity integration
+            o["vel"][1] += GRAVITY
+            o["vel"][0] *= FRICTION
+            o["vel"][1] *= FRICTION
+            o["pos"][0] += o["vel"][0] * dt * 60
+            o["pos"][1] += o["vel"][1] * dt * 60
+
+        # World bounds
+        if o["type"] == "circle":
+            circle_world_bounds(o, W, H)
+        else:
+            box_world_bounds(o, W, H)
+
+    # --- Object–object collisions (circles only for now) ---
+    for i in range(len(objects)):
+        for j in range(i+1, len(objects)):
+            a, b = objects[i], objects[j]
+            if a["type"] == "circle" and b["type"] == "circle":
+                resolve_circle_circle(a, b)
+            # (Extension idea: circle–box & box–box can be added later)
+
+    # --- Draw objects ---
+    for o in objects:
+        if o["type"] == "circle":
+            cv2.circle(canvas, (int(o["pos"][0]), int(o["pos"][1])), o["r"], o["color"], -1)
+            if o.get("grabbed"):
+                cv2.circle(canvas, (int(o["pos"][0]), int(o["pos"][1])), o["r"]+6, (255,255,255), 2)
+        else:
+            cx, cy = int(o["pos"][0]), int(o["pos"][1])
+            sx, sy = o["size"]
+            x1, y1 = int(cx - sx/2), int(cy - sy/2)
+            x2, y2 = int(cx + sx/2), int(cy + sy/2)
+            cv2.rectangle(canvas, (x1,y1), (x2,y2), o["color"], -1)
+            if o.get("grabbed"):
+                cv2.rectangle(canvas, (x1-4,y1-4), (x2+4,y2+4), (255,255,255), 2)
+
+    # HUD
+    mode = "GRAB" if grip else "OPEN"
+    cv2.putText(canvas, f"Mode: {mode} | Objects: {len(objects)}  [n: new, r: reset, q: quit]",
+                (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (220,220,220), 2)
+
+    cv2.imshow("Hand Physics Sandbox (2D)", canvas)
+    key = cv2.waitKey(1) & 0xFF
+    if key == ord('q'):
+        break
+    elif key == ord('r'):
+        reset_scene(W, H)
+    elif key == ord('n'):
+        objects.append(new_obj(W, H))
+
+cap.release()
+cv2.destroyAllWindows()
